@@ -1,0 +1,45 @@
+{
+  "protocol": "Avito official validation split, same candidate sets; one epoch per model",
+  "validation": {
+    "groups": 14423,
+    "rows": 1389971,
+    "positives": 21983
+  },
+  "runs": [
+    {
+      "run": "raw5_full",
+      "primary_metrics_evidence": "historical report (six decimals); raw training log not included",
+      "ndcg": 0.347364,
+      "ndcg_at_10": 0.212709,
+      "ndcg_at_30": 0.28355
+    },
+    {
+      "run": "cos7_full",
+      "primary_metrics_evidence": "historical report (six decimals); raw training log not included",
+      "ndcg": 0.365298,
+      "ndcg_at_10": 0.236805,
+      "ndcg_at_30": 0.305757,
+      "rescue_evidence": "historical aggregate",
+      "p_delta_ndcg30": 0.044158368199260965,
+      "blind_positives": 7802,
+      "rescued_positives": 1112,
+      "rescue_at_30": 0.14252755703665726,
+      "feeds_compared": 14423,
+      "candidate_rows": 1389971
+    },
+    {
+      "run": "cos7_hard_tiers_1_2",
+      "primary_metrics_evidence": "historical epoch log",
+      "ndcg": 0.34117633506272893,
+      "ndcg_at_10": 0.20491936753727075,
+      "ndcg_at_30": 0.27684684807634696,
+      "rescue_evidence": "historical aggregate",
+      "p_delta_ndcg30": 0.056295077687037336,
+      "blind_positives": 7802,
+      "rescued_positives": 1480,
+      "rescue_at_30": 0.18969495001281722,
+      "feeds_compared": 14423,
+      "candidate_rows": 1389971
+    }
+  ]
+}
