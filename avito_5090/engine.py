@@ -30,10 +30,7 @@ from .training_control import PauseControl
 
 
 def runtime(config, device_override=None):
-    # 原版实现：trainer 的 CUDA 训练主要使用 bf16 autocast，推理精度在 config.py 独立设置。
-    # 原版目的：利用 bf16 的范围和吞吐，不需要 fp16 GradScaler。
-    # 本版改动：提供显式 auto/fp32/bf16/fp16 选择，训练和推理配置随 checkpoint 保存；CPU override 用 fp32。
-    # 适配目的：让当前单 GPU 与 CPU 都能使用同一项目；fp16 的溢出回退是新增路径的职责，不是原版缺陷。
+    # 检查设备和精度配对。显式 CPU 推理用 FP32，不沿用训练时的 CUDA BF16 设置。
     device = device_override or config.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -62,10 +59,8 @@ def to_device(batch, device):
 
 
 def dataset(root, split, vocab, config, limit=0, epoch=0, model_config=None, allow_feed_ids=None):
-    # 原版实现：参考 launcher 按逐样本 batch_size 和固定的各域 seq_max_lens 控制工作量。
-    # 原版目的：在其已知样本形状下管理训练吞吐和显存。
-    # 本版改动：除动态 M/H 外，把 peer、macro-layer、head、query/pool token 倍率折进预算。
-    # 适配目的：同样 B*M*H 在不同 full/资源配置下不被错误视为相同开销；这是工作量估计，不是显存硬保证。
+    # 候选数、历史长度、模型层/头/查询数都会影响每批成本。
+    # 这些上限用于估算工作量和动态分批，不是显存占用承诺。
     pair_budget, cross_budget = config.max_pair_cells, config.max_cross_cells
     if model_config is not None:
         # full 的 peer/层/head/query 数进入预算；同一 B*M*H 不代表不同模型占用相同资源。
@@ -202,7 +197,7 @@ def train(data, output, cfg, resume=None, epochs=None, init_from=None, tier_inde
         raise ValueError("graph=True is experimental; use graph=False for the production engine")
     if resume and init_from:
         raise ValueError("resume continues one run; init_from starts a fresh run from weights")
-    # 此前失败只抛异常；现在留存失败栈与最近一次已完成日志，避免下次仅凭记忆解释。
+    # 运行失败时记录最近的进度和错误，方便用已有检查点排查。
     directory = Path(output)
     failure_context = {}
     owned = not directory.exists() or (resume and Path(resume).is_file() and Path(resume).resolve().parent == directory.resolve())
@@ -269,10 +264,7 @@ def _train_impl(data, output, cfg, resume=None, epochs=None, failure_context=Non
         # Real batches vary in M/H; dynamic kernels avoid one compile per length.
         compile_peers(model, dynamic=True)
         compiled = True
-    # 原版实现：trainer.py 将 embedding 交给 Adagrad，dense 支持 Muon+辅助 AdamW 或 AdamW，
-    # 并有大表 cold restart 等配套策略；这是其巨型稀疏参数规模下的优化器设计。
-    # 本版改动：当前 Avito 有界哈希表和 dense 参数统一使用标准 AdamW，不移植 cold restart/Muon 依赖。
-    # 适配目的：简化安装、CPU/CUDA 运行与完整恢复状态；并非断言 AdamW 的收敛质量优于原优化器。
+    # 本 EP6 路线统一用 AdamW，便于在 CPU/CUDA 间恢复；不移植上游的 Muon 或稀疏表重置。
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.train.learning_rate,
                                   weight_decay=cfg.train.weight_decay, fused=device.type == "cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and precision == "fp16")
@@ -395,10 +387,8 @@ def _train_impl(data, output, cfg, resume=None, epochs=None, failure_context=Non
         def update():
             nonlocal step, pending, skipped_overflow, last_save
             scaler.unscale_(optimizer)
-            # 原版实现：_train_step 按 accum_steps 缩放逐样本 BCE 后累积，服务其原有 microbatch 协议。
-            # 原版目的：获得较大的有效样本 batch，降低单次显存需求。
-            # 本版改动：先累积每 feed loss.sum()，unscale 后按实际 pending feed 数归一，再裁剪/更新。
-            # 适配目的：动态装批和最后不足窗口的尾批也保持 feed 等权，不能把不同大小 microbatch 简单等权。
+            # 每批先累积组级 loss 的总和；反缩放后按这一窗口实际组数归一再裁剪。
+            # 逐批取均值会让大小不同的批拥有相同权重，也会误计最后的不足批。
             grads = [p.grad for p in model.parameters() if p.grad is not None]
             if device.type == "cuda":
                 torch._foreach_div_(grads, float(pending))
@@ -479,8 +469,7 @@ def _train_impl(data, output, cfg, resume=None, epochs=None, failure_context=Non
         save_resume(epoch_state())
         with ema.apply(model):
             failure_context.update(stage="validation", optimizer_step=step)
-            # 此前只返回聚合 NDCG，无法还原错排；新增整份 val 的原始候选、peer 分数、切片与坏例。
-            # 目的：以后“哪里差”由原始结果回答；“为什么差”必须进一步对照验证，不能把相关性写成因果。
+            # 诊断会保存候选级键、标签和分数，用于核对错排；含逐行数据，只留在本地。
             diag_name = f"epoch_{epoch + 1:04d}"
             if (output / "diagnostics" / diag_name).exists():
                 diag_name += f"_attempt_{uuid.uuid4().hex[:8]}"
@@ -502,10 +491,7 @@ def _train_impl(data, output, cfg, resume=None, epochs=None, failure_context=Non
                     save_atomic(snapshot, epoch_checkpoint)
             else:
                 validation = evaluate_model(model, val_data, cfg.train, device, precision)
-            # 原版实现：trainer.py 按验证 AUC 维护 best/top-N checkpoint 池。
-            # 原版目的：保存最能区分转化正负例的模型；Avito 则按 feed 内 NDCG 评价。
-            # 本版改动：依据部署模式（mean/single）对应的完整 val NDCG 保存 best.pt，@10/@30 只报告。
-            # 适配目的：选模与最终评分定义一致，不能沿用原 AUC，也不照搬 baseline 的 @30/Logloss 选模。
+            # 按实际服务策略（单模型或模型均值）的完整验证 NDCG 选 best.pt；@10/@30 仅报告。
             improved = validation["ndcg"] > best
             if improved:
                 best, stale = validation["ndcg"], 0
@@ -560,6 +546,7 @@ def load_for_inference(path, device_override=None, fp32_head=False):
 
 
 def evaluate(data, checkpoint, split="val", device=None, max_feeds=0, diagnostics=None, fp32_head=False):
+    # 真正的指标需要标签，只支持 train/val；无标签 test 请走 predict。
     if split not in ("train", "val"):
         raise ValueError("evaluation requires a labeled train/val split")
     model, cfg, vocab, device, precision = load_for_inference(checkpoint, device, fp32_head=fp32_head)
@@ -583,11 +570,8 @@ def evaluate(data, checkpoint, split="val", device=None, max_feeds=0, diagnostic
 
 @torch.inference_mode()
 def predict(data, checkpoint, output, template, device=None, max_feeds=0, fp32_head=False):
-    # 原版实现：infer.py 累积 sigmoid 概率和 user_ids，再写 predictions.json 的 predictions 字典。
-    # 原版目的：满足 TAAC 原预测接口；它不是 Avito 每个 (feed_id,item_id) 一行的 Parquet 模板。
-    # 本版改动：按批写 float32 raw logits 与两个 int32 键到临时 Parquet，通过模板检查才生成正式文件。
-    # 适配目的：同一用户多次 feed 不丢键，预测可流式写出；raw logits 避免 sigmoid 饱和造成额外同分。
-    # 边界：这是输出/排序协议改变，不代表得到了校准后的转化概率。
+    # 输出逐 (feed_id, item_id) 的 float32 原始排序分数，不是校准后的转化概率。
+    # 数据先按批写临时 Parquet，模板检查通过后才落正式文件。
     output = Path(output)
     if output.exists():
         raise FileExistsError(output)

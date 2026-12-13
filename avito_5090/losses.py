@@ -6,11 +6,9 @@ from torch.nn import functional as F
 
 
 def ranking_loss(logits, target, valid, list_weight=1., lambda_weight=.5, bce_weight=.1, pair_chunk=128, *, check_valid=True):
-    # 原版实现：trainer.py:_train_step 对 label_type==2 的逐条标签做 BCE；pair_loss_value=0 仅留兼容接口。
-    # 原版目的：拟合 pCVR 二分类概率，按 AUC/Logloss 评估，不直接优化每个 feed 的候选次序。
-    # 本版改动：改读 Avito target[B,M]，组合多正例 listwise、NDCG 交换权重的 pairwise 和辅助 BCE。
-    # 适配目的：监督信号对应 feed 内排序；先在每个 feed 内归约，再由外层按 feed 等权求平均。
-    # 边界：这是目标函数重写；listwise/LambdaRank 是 NDCG 的代理目标，不保证实际 NDCG 必然提高。
+    # 输入 logits/target/valid 都按 [B,M] 排列：B 是推荐组，M 是组内候选。
+    # 在组内合并 Listwise、可选配对和 BCE。返回每组损失与诊断项；外层再按实际组数归一。
+    # Listwise 和配对损失是排序代理，不能据训练损失直接断言 NDCG 提升。
     logits, target = logits.float(), target.float()
     if check_valid and not valid.any(dim=1).all():
         raise ValueError("empty candidate feed")
@@ -56,11 +54,8 @@ def ranking_loss(logits, target, valid, list_weight=1., lambda_weight=.5, bce_we
 
 
 def distillation_loss(student, teacher, valid, temperature=2.):
-    # 原版实现：dml.py 在逐条 sigmoid 转化概率上做 MSE 或 binary KL，教师预测 detach。
-    # 原版目的：让各 peer 学习其他模型的转化预测，同时阻断教师方向的反传。
-    # 本版改动：在同一 feed 的有效候选上形成 softmax 排序分布，计算带温度/T² 的 KL；仍 detach 教师。
-    # 适配目的：互学习的对象变成候选间相对偏好，而非把每个候选当互不相关的二分类概率。
-    # 教师 detach，且在有效候选内计算，防止 KL 中 0 * (-inf - -inf)。
+    # 教师分数从计算图分离；在同一组的有效候选上对温度缩放后的 softmax 做 KL。
+    # 这是相对排序蒸馏，不是逐条转化概率蒸馏。
     s = F.log_softmax((student.float() / temperature).masked_fill(~valid, -torch.inf), dim=1)
     t = F.log_softmax((teacher.detach().float() / temperature).masked_fill(~valid, -torch.inf), dim=1)
     safe_s, safe_t = s.masked_fill(~valid, 0.), t.masked_fill(~valid, 0.)
@@ -97,10 +92,7 @@ def bce_hard_pair_loss(logits, target, valid, hard_weight=.25, k=20, margin=.2, 
 
 
 def mutual_ranking_loss(outputs, target, valid, config, *, check_valid=True):
-    # 原版实现：DMLTrainer 对各 peer 的监督 BCE 求和，再加互学习项。
-    # 原版目的：一次 backward 更新所有 peer；detach 保证每个 peer 只接收其学生损失的梯度。
-    # 本版改动：每个 peer 使用上述 feed 排序目标，最后对 peer 求平均，并保留每 feed 的 loss 向量。
-    # 适配目的：peer 数和动态 microbatch 大小不会直接放大损失尺度；engine 再按真实 feed 数累积。
+    # 各模型分别计算组内损失，再取模型均值。输出仍按组保留，由训练器负责跨批累积。
     terms, logs = [], {}
     for i, output in enumerate(outputs):
         loss_type = getattr(config, "loss_type", "legacy")

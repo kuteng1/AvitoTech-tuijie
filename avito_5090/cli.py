@@ -7,6 +7,8 @@ from .config import load_config
 
 
 def main(argv=None):
+    # inspect 检查本地数据；evaluate 需要标签；predict 只生成并校验本地文件。
+    # 外部调用者传 argv 时，仍走与 python -m avito_5090 相同的解析和校验。
     parser = argparse.ArgumentParser(description="UniDot adapted to Avito feed ranking")
     sub = parser.add_subparsers(dest="command", required=True)
     inspect = sub.add_parser("inspect", help="validate schemas, vectors metadata and sampled feed rows")

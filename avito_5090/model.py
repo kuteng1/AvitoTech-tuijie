@@ -23,20 +23,13 @@ from torch.utils.checkpoint import checkpoint
 from .config import ModelConfig
 from .vendor.unidot.blocks import FuseFFN, WukongLayer
 
-# 原版实现：上游 unified_model.py:UnifiedModel 面向单条 user-item 的 pCVR，
-# 用 Wukong 交互路、HyFormer 历史检索路、FuseFFN 和 FMHighway 共同输出转化 logit。
-# 原版目的：统一非序列特征交互与用户行为序列建模，改善逐条转化预测。
-# 本版改动：保留 WukongLayer/FuseFFN 原始计算，重写 Avito 的 tokenizer、历史编排和 feed 输出。
-# 适配目的：直接处理 [B,M,...] 的完整候选集合，以 feed 内排序为目标；不要求伪造 TAAC fid。
-# 对照版本：linrongc/kdd26_unidot@1399702006a1fc2f86329c8c6133f3f3ac1e6d0d。
+# 本文件把逐条预测适配为 Avito 的整组候选排序。字段投影、历史编排和组内输出在此实现。
+# WukongLayer 与 FuseFFN 保留 UniDot 原始计算；固定来源见 vendor/unidot/UPSTREAM.md。
 
 
 def hash_ids(ids, buckets):
-    # 原版实现：common.py:HashEmbedding/make_skip_embedding 也支持大 ID 哈希，且有 TAAC 专用保留槽。
-    # 原版目的：限制高基数特征表大小，同时保留 item 身份信号；哈希思想并非本版新增。
-    # 本版改动：为 Avito user/item 分别配置桶数，raw ID=0 映射缺失槽 1，真实 ID 映射到 2 以上。
-    # 适配目的：对应 Avito 的匿名 ID/缺失语义，并让候选与历史使用完全相同的 item 映射。
-    # 针对匿名大 ID：稳定整数 hash，避免按最大 ID 建表；缺失 ID=0 与 padding 由 mask 区分。
+    # 匿名 ID 用固定大小哈希表：真实 ID 映射到 2 以上，0 对应缺失槽 1。
+    # 候选和历史共用 item 映射；填充位置由掩码处理。
     return torch.where(ids > 0, (ids * 2654435761).remainder(buckets) + 2, 1)
 
 
@@ -60,13 +53,8 @@ class SharedRetrieval(nn.Module):
 
     def forward(self, query, memory, memory_valid):
         b, m, t, d = query.shape
-        # 原版实现：UnifiedHyFormerBlock 用 item tokens 查询该样本的各域序列，序列 trunk 还可接收
-        # 当前候选的 cond_flat；输入 batch 轴对应单条 user-item 样本，不含 Avito 的 M 候选轴。
-        # 原版目的：检索与当前待评分物品相关的行为，保留候选相关性。
-        # 本版改动：候选条件留在 query/pool，K/V 为 [B,H,D]；query 沿 M 分块，候选间不复制历史。
-        # 适配目的：让同 feed 的 M 个候选共用历史内存，并限制 query 的临时工作量。
-        # 边界：这是检索组织方式的改写，不是原版候选条件 trunk 的数值等价替换。
-        # Avito 同一 feed 的 M 个候选共用 K/V；不创建 [B,M,H,D] 的历史副本。
+        # K/V 按组保存为 [B,H,D]，同组 M 个候选只分块发送自己的 query。
+        # 候选条件移到查询/池化而不进入历史编码器，不等价于逐候选编码历史。
         k, v = self.kv(memory).chunk(2, -1)
         k = k.view(b, -1, self.heads, d // self.heads).transpose(1, 2)
         v = v.view(b, -1, self.heads, d // self.heads).transpose(1, 2)
@@ -94,11 +82,7 @@ class AvitoUniDotBlock(nn.Module):
         self.retrieval = SharedRetrieval(cfg)
         self.history_fuse = nn.Sequential(nn.LayerNorm(d * 2), nn.Linear(d * 2, d * 2), nn.GELU(), nn.Linear(d * 2, d))
         width = t * 2 + c
-        # 原版实现：WukongLayer 并行计算 LCB 与低秩 FMB，再 concat + residual + LayerNorm；
-        # FuseFFN 用 token-axis NCB 和 channel FFN 交换两条路的残差，输出投影从零初始化。
-        # 原版目的：显式建模二阶特征交互，并让交互路和检索路逐层交换信息。
-        # 本版改动：这两个类从上游原样提取；仅用 Avito 的固定 token 数构造它们，未改其公式。
-        # 适配目的：复用 UniDot 核心，而把字段、M/H 形状和 mask 的变化限制在本包装层。
+        # 两个模块原样来自 UniDot。Wukong 混合固定字段 token，FuseFFN 交换交互路和检索路的残差。
         self.mixers = nn.ModuleList([WukongLayer(width, width // 2, width - width // 2, d,
                                                 fmb_rank=cfg.fmb_rank, fmb_hidden_mult=1,
                                                 dropout=cfg.dropout) for _ in range(cfg.mixer_depth)])
@@ -112,10 +96,8 @@ class AvitoUniDotBlock(nn.Module):
         pool_count = cfg.pool_channels if cfg.use_pool else 0
         queries = [h]
         if pool_count:
-            # 原版实现：MultiChannelSeqPool 用当前交互状态给各历史域做多通道 softmax pooling。
-            # 原版目的：把序列摘要注入 Wukong，使序列信息也参与非序列特征交互。
-            # 本版改动：把候选的 w 状态均值投影为多个 pool queries，查询同一份 Avito 历史。
-            # 适配目的：保留候选相关的多通道摘要，同时不虚构原版的四个行为域；pool 算法并非原样移植。
+            # 用当前候选的交互状态生成多个池化查询，对同一份 Avito 历史取摘要。
+            # 这里没有构造上游多域输入；各查询只在这条历史上工作。
             queries.append(self.pool_query(w.mean(-2)).reshape(b, m, pool_count, d))
         if cfg.use_history:
             response = self.retrieval(torch.cat(queries, -2), memory, memory_valid)
@@ -125,12 +107,8 @@ class AvitoUniDotBlock(nn.Module):
         else:
             item_response, h_out = torch.zeros_like(h), h
             pool = w.new_zeros(b, m, pool_count, d) if pool_count else None
-        # 原版实现：Wukong 的 T 轴是具有固定语义的 user/item/pool 特征 tokens，而非候选列表。
-        # 原版目的：用可学习的固定 token 混合权重建模字段交互。
-        # 本版改动：把真实候选打包到 batch 轴 N，仍让 T 轴只表示单候选的固定特征 tokens。
-        # 适配目的：避免把随机候选槽位误当固定字段；padding 候选也不消耗 Wukong 计算。
-        # 正常数据路径携带 CPU 预制索引；手工单独调用 block 时保留兼容路径。
-        # index_select/index_copy 的输出长度已知，不再在每层布尔打包/反向中取动态长度同步。
+        # 将真实候选移到批轴，token 轴仍是固定字段。这样不会把随机候选位置当成字段。
+        # 常规路径复用 CPU 预制索引；单独调用时保留现场构造的兼容路径。
         packed_w = w.reshape(b * m, cfg.tokens * 2, d)
         packed_h = h_out.reshape(b * m, cfg.tokens, d)
         packed_pool = pool.reshape(b * m, pool_count, d) if pool is not None else None
@@ -159,16 +137,12 @@ class AvitoUniDotBlock(nn.Module):
             keep = candidate_valid[:, :, None, None]
             new_w = packed_w.reshape_as(w) * keep
             new_h = packed_h.reshape_as(h) * keep
-        # 原版实现：FMHighway 累积各层的 per-domain dots 及可选 U×I cross-bus dots，直送分类头。
-        # 原版目的：让显式二阶信号绕过深层融合，避免只能依赖最终隐状态记住这些交互。
-        # 本版改动：为 Avito 单历史流计算每层 T_u*T_i 个 U×I dots 和 T_i 个 query×history dots。
-        # 适配目的：保留 Highway 思路，但不沿用 TAAC 域数/读出维度；这些值最终用于相关性排序。
+        # Highway 保留 U×I 与检索响应的点积，送入最终评分头。
+        # Avito 只对现有单历史流产生这些信号，不沿用上游多域维度。
         u = self.norm_dot(new_w[:, :, :cfg.tokens])
         i = self.norm_dot(new_h)
         if self.fast_dots:
-            # [5090] 原式：matmul(u.float(), i.float().T)。在 autocast 下 u/i 已是 bf16，
-            # 转 fp32 只是把同一份数值展开成 4 字节，多两次显存读写和一次 fp32 GEMM。
-            # bf16 matmul 在张量核内按 fp32 累加，且省掉两份 fp32 副本；语义仍是同一组点积。
+            # BF16 快速路径省去输入的 FP32 拷贝，点积定义不变；不要假定不同精度逐位一致。
             ui = torch.matmul(u, i.transpose(-1, -2)).flatten(-2) / d ** .5
             hist_dot = (self.norm_dot(h) * self.norm_dot(item_response)).sum(-1) / d ** .5
         else:
@@ -187,13 +161,8 @@ class AvitoUniDotRanker(nn.Module):
         self.cfg = cfg
         d, e, t = cfg.width, cfg.id_dim, cfg.tokens
         self.user_ids = nn.Embedding(cfg.user_buckets + 2, e, padding_idx=0)
-        # 原版实现：InputTokenizer 按 TAAC user_int/item_int、预训练 embedding fid 分别构造 tokens，
-        # 并为 Wukong/HyFormer 使用不同 item 视图；其 feature-id/schema 常量不能直接解释 Avito 字段。
-        # 原版目的：把异构字段投影到同一 token 空间，同时给两条路不同的物品表示。
-        # 本版改动：用 user_embedding、f1..f5、128维 item 向量和真实历史字段重建 tokenizer，
-        # 保留两路独立 item 投影；候选与历史的 item/category 在同一 peer 内共表。
-        # 适配目的：保持 Avito 跨候选/历史的身份一致性，且不让 embedding_idx、target 或 pos 充当输入。
-        # 候选和历史共用 item/category embedding，使两者的匿名 ID 语义保持一致。
+        # 两条交互路保留独立 item 投影；候选与历史共享同一模型内的 item/category 词表。
+        # 行号只用于定位向量，标签和候选展示位不作为输入字段。
         self.item_ids = nn.Embedding(cfg.item_buckets + 2, e, padding_idx=0)
         def vocab_size(name):
             return max([1, *map(int, vocab[name].values())]) + 1
@@ -232,12 +201,8 @@ class AvitoUniDotRanker(nn.Module):
             self.event_sources(batch["history_event_source"]), batch["history_aux"],
         ], -1)
         history = self.history_projection(features) + self.recency(torch.arange(h, device=valid.device))[None]
-        # 原版实现：SequenceStage/SequenceEmbedder 支持多域序列、RoPE、真实事件时间差桶及归并流。
-        # 原版目的：利用行为顺序、真实时间间隔和跨域交互建模兴趣变化。
-        # 本版改动：Avito 只有一份从新到旧的历史且无历史事件时间戳，改用新近位置 embedding；
-        # bidirectional encoder 只查看请求提供的过去事件，空历史另加 null memory 和独立空历史标记。
-        # 适配目的：使用真实可得信息，不拿请求 timestamp 伪造每个事件时间；空历史也能安全评分。
-        # 空历史仍有唯一有效 null key，防止全屏蔽 attention 产生 NaN；不伪造事件时间。
+        # 历史按新近位置编码；数据里没有每个历史事件的真实时间戳，不用请求时间补造。
+        # 空历史给一个有效的 null key，避免注意力所有键都被屏蔽；它不算真实事件。
         history = torch.cat([history, self.null_history.expand(len(valid), -1, -1)], 1)
         memory_valid = torch.cat([valid, ~valid.any(1, keepdim=True)], 1)
         return self.history_encoder(history, src_key_padding_mask=~memory_valid), memory_valid
@@ -265,12 +230,8 @@ class AvitoUniDotRanker(nn.Module):
         item_w = self.item_projection_w(candidates).reshape(b, m, c.tokens, c.width)
         h = self.item_projection_h(candidates).reshape(b, m, c.tokens, c.width)
         w = torch.cat([user[:, None].expand(-1, m, -1, -1), item_w], -2)
-        # 原版实现：UnifiedModel._forward_impl 已把 seq_stage.encode 放在 macro-layer 循环外，
-        # 一次 forward 内的历史也已跨层复用；不能把“原版每层重复编码”作为本版加速理由。
-        # 原版目的：减少各层重复计算，并保留由当前 user-item cond_flat 调制的序列表示。
-        # 本版改动：历史 trunk 不再依赖单候选，复用范围扩大到整个 feed 的 M 个候选；
-        # 候选条件通过各层 query 和 pool 注入，每个 peer 仍独立运行自己的 trunk。
-        # 适配目的：避免把 Avito feed 展开为 M 个样本后重复编码同一历史；代价是改变了条件注入位置。
+        # 历史为每个模型的每个推荐组编码一次，给组内各候选和各层共用。
+        # 上游也跨层复用历史；这里新增的是跨同组候选复用。候选差异仍随各层 query 和 pool 注入。
         memory, memory_valid = self.encode_history(batch)
         all_dots = []
         for block in self.blocks:
@@ -281,10 +242,8 @@ class AvitoUniDotRanker(nn.Module):
             all_dots.append(dots)
         summary = self.summary(torch.cat([w, h], -2).flatten(-2))
         if self.context is not None:
-            # 原版实现：单条 pCVR 样本只含一个待评分 item，没有这个跨 Avito 候选集合的 context 层。
-            # 原版目的：输出当前 user-item 的转化分数，不直接建模同 feed 其他候选的竞争关系。
-            # 本版改动【新增】：对 [B,M,D] 做无候选位置编码的 set self-attention，padding 屏蔽 keys。
-            # 适配目的：让候选结合完整 feed 竞争上下文评分，并保持对 val/test 随机混排的置换等变。
+            # 对组内候选状态 [B,M,D] 做集合自注意力，不加候选位置编码。
+            # 屏蔽填充键；对候选换序时，每个候选的分数也随同一顺序换位。
             summary = self.context(summary, src_key_padding_mask=~valid)
         readout = [summary]
         if self.highway_norm is not None:

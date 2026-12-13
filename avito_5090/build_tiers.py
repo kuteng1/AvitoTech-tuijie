@@ -15,6 +15,7 @@ from .metrics import compute_metrics
 
 def select_tiers(values):
     """Keep score zero and the lowest third of nonzero NDCG@30, ties included."""
+    # 并列分数整体保留，最低非零档不是硬截成恰好三分之一。
     if not len(values) or not np.isfinite(values).all() or np.any((values < 0) | (values > 1 + 1e-9)):
         raise ValueError("expected nonempty, finite per-feed NDCG@30 values")
     positive = values[values > 0]
@@ -25,6 +26,7 @@ def select_tiers(values):
 
 @torch.inference_mode()
 def build(data, checkpoint, output, device=None):
+    # 只在带标签的训练集上选档，不从验证或测试挑选训练组。
     if output.exists():
         raise FileExistsError(output)
     model, cfg, vocab, device, precision = load_for_inference(checkpoint, device)

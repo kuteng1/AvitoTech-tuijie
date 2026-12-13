@@ -36,10 +36,8 @@ def explicit_columns(drop_features=(), *, raw_candidate_features=False, keep_can
 
 def collate_feeds(feeds, vocab, embeddings, *, allow_duplicate_candidates=False, drop_features=(),
                   raw_candidate_features=False, keep_candidate_cosines=False):
-    # 原版实现：PCVRParquetDataset 按 TAAC FeatureSchema 输出逐样本的 user/item fid、dense 和多域 seq tensor。
-    # 原版目的：为 UnifiedModel 的固定字段 tokenizer 准备连续 buffer，并非把一个 Avito feed 展开/恢复。
-    # 本版改动：以整份 feed 为元素，候选和历史分别 padding，附带显式 valid mask 与原始提交键。
-    # 适配目的：保留 NDCG 分组、候选字段一一对齐和变长历史，避免拆散 feed 导致排序目标发生变化。
+    # 输入保留每组完整候选；输出分别填充候选和历史并附有效掩码与提交键。
+    # B 为推荐组数，M 为候选维，H 为历史维。不能把候选拆成互不相关的训练行。
     if not feeds:
         raise ValueError("Cannot collate empty feed batch")
     for feed in feeds:
@@ -68,10 +66,8 @@ def collate_feeds(feeds, vocab, embeddings, *, allow_duplicate_candidates=False,
         out["target"] = np.zeros((b, m), np.float32)
     indices = np.concatenate([np.asarray(feed[name], np.int64) for feed in feeds
                               for name in ("item_id__embedding_idx", "history__item_id__embedding_idx")])
-    # 原版实现：可学习 ID 的 lookup 已能在 DML peer 间共享，但没有此 Avito 外部 int8 表的 batch gather。
-    # 本版改动【新增】：把本 batch 候选和历史行号合并，unique 后读取一次，再按 inverse 还原各自位置。
-    # 适配目的：重复热门 item 只读一遍；去重不改变候选/事件顺序，也不把整张 128 维表搬到内存。
-    # 当前 batch 的候选/历史统一去重，热门 item 不重复读盘；不建立全表 float32 缓存。
+    # 合并候选和历史的向量行号，在当前批内去重读取，再还原各自的原顺序。
+    # 只减少内存映射的重复读取，不改变候选菜单，也不建立全表浮点缓存。
     unique, inverse = np.unique(indices, return_inverse=True)
     try:
         vectors = embeddings.gather(unique)[inverse]
@@ -116,7 +112,7 @@ def collate_feeds(feeds, vocab, embeddings, *, allow_duplicate_candidates=False,
                 for start, values in _history_similarities(items, valid_history):
                     out["candidate_features"][i, start:start + len(values), -1] = values.max(axis=1)
         else:
-            # Legacy feature generation is isolated from the raw-only path.
+            # 旧版派生特征与 raw5/cos7 输入分开，后者不会读取这里的列。
             features = np.zeros((n, EXPLICIT_WIDTH), np.float32)
             features[:, :5] = official
             features[:, 5:10] = missing

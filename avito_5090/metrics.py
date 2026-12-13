@@ -3,11 +3,8 @@ import numpy as np
 
 
 class MetricAccumulator:
-    # 原版实现：trainer.py:_compute_binary_auc 汇集逐条预测计算 ROC AUC，trainer 按 AUC 选 checkpoint。
-    # 原版目的：衡量 pCVR 样本总体的正负区分能力；这种全局指标不对应 Avito 的 feed 等权评价。
-    # 本版改动：对每个 feed 独立计算完整 NDCG/@10/@30，只累计三个和与计数。
-    # 适配目的：严格对齐 baseline/calculate_metrics.py 的同分/无正例规则，并避免保留全部 val 预测。
-    # 来源边界：这里的 NDCG 语义来自 Avito 官方 baseline，不是从 UniDot 的 AUC 公式改名而来。
+    # 只累计完整 NDCG、@10、@30 的组级和及分母，不在内存保存全量预测。
+    # 这是 Avito 官方的按组等权口径；不沿用 UniDot 的整表 AUC 选模。
     def __init__(self):
         self.sums = np.zeros(3, dtype=np.float64)
         self.groups = self.rows = self.positives = self.empty = 0

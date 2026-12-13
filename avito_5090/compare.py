@@ -41,6 +41,7 @@ def align(reference, candidate):
 
 
 def compute(reference_path, candidate_path, limit=0, bootstrap=1000, seed=0):
+    # 逐候选键与标签严格对齐。若参照没有漏出的正例，Rescue@30 为 null。
     reference, ref_feeds = load_dump(reference_path, limit)
     candidate, new_feeds = load_dump(candidate_path, limit)
     if ref_feeds != new_feeds:
